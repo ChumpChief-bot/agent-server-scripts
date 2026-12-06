@@ -29,7 +29,7 @@ OCI_UPPER_SIZE="${OCI_UPPER_SIZE:-8G}"
 BASE_NET_RULES=("allow@host" "allow@public")
 
 # Packages to install during provisioning (space-separated)
-PACKAGES="${PACKAGES:-gh neovim git curl jq tmux}"
+PACKAGES="${PACKAGES:-gh neovim git curl jq tmux build-essential fd-find ripgrep}"
 
 # Shell to use for interactive sessions
 SHELL="${SHELL:-/bin/bash}"
@@ -189,6 +189,10 @@ cmd_provision() {
         info "Installing packages: ${PACKAGES}"
         msb exec "${SANDBOX_NAME}" -- bash -c "DEBIAN_FRONTEND=noninteractive apt-get install -y ${PACKAGES}"
     fi
+
+    # Debian's fd-find package installs as 'fdfind'; symlink it as 'fd'
+    info "Linking fdfind as fd..."
+    msb exec "${SANDBOX_NAME}" -- bash -c 'if command -v fdfind &>/dev/null; then ln -sf /usr/bin/fdfind /usr/local/bin/fd; fi'
 
     # Install nvm (latest stable)
     info "Installing nvm..."
