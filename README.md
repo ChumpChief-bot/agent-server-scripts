@@ -85,16 +85,18 @@ Key settings in `sandbox` are overridable via environment variables:
 | `MEMORY` | `2G` | Memory limit |
 | `OCI_UPPER_SIZE` | `8G` | OCI upper filesystem size |
 | `PACKAGES` | `gh neovim git curl jq tmux build-essential fd-find ripgrep` | APT packages to install |
-| `SHELL` | `/bin/bash` | Default shell for interactive sessions |
+| `SANDBOX_SHELL` | `/bin/bash` | Default shell for interactive sessions (not `$SHELL`, which is the user's login shell) |
 | `WORKDIR` | `~/git` | Default working directory (SFTP) / SSH login cd target |
 | `GIT_USER_NAME` | `ChumpChief-bot` | Git user name |
 | `GIT_USER_EMAIL` | `chump.chief.bot@gmail.com` | Git user email |
+| `LLAMA_HOST` | — | Hostname of the llama.cpp server; skips the host prompt if set |
+| `LLAMA_PORT` | — | Port of the llama.cpp server; skips the port prompt if set |
 
 The `provision` command also prompts interactively for:
 
 | Prompt | Env override | Description |
 |---|---|---|
 | Sandbox name | — | Unique container name |
-| llama.cpp host | — | Hostname of the llama.cpp server (always prompted) |
-| llama.cpp port | — | Port of the llama.cpp server (always prompted) |
+| llama.cpp host | `LLAMA_HOST` | Hostname of the llama.cpp server (prompted only if unset) |
+| llama.cpp port | `LLAMA_PORT` | Port of the llama.cpp server (prompted only if unset) |
 | GitHub token | `GITHUB_TOKEN` | Classic PAT for repo/workflow access |
