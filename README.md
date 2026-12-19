@@ -34,7 +34,7 @@ Run the one-liner from Quick Start, or clone the repo and run:
 ./host_scripts/setup_host
 ```
 
-Either way, this updates system packages, installs `curl`, `git`, `wget`, `jq`, `openssh-server`, Node.js (via nvm, latest LTS), and microsandbox globally. Downloads the latest scripts from the repo into `~/bin` (added to PATH). Re-run anytime to update.
+Either way, this updates system packages, installs `curl`, `git`, `wget`, `jq`, `openssh-server`, Node.js (via nvm, latest LTS), and microsandbox globally, and configures the msb secret store to use the file backend. Downloads the latest scripts from the repo into `~/bin` (added to PATH). Re-run anytime to update.
 
 ### 2. Provision a sandbox
 
@@ -107,24 +107,37 @@ The `provision` command also prompts interactively for:
 
 ### How the GitHub token is handled
 
-The real token never enters the sandbox. It is bound to the sandbox as an
-msb secret (`--secret GITHUB_TOKEN:headers=[Authorization]@github.com,...`):
-the guest environment receives a placeholder, and msb substitutes the real
-value host-side at the network boundary, only on egress to the allowed GitHub
-hosts. Requests anywhere else see only the meaningless placeholder. The
-`headers=[Authorization]` scope further restricts substitution to the
-`Authorization` header - the only header `git`, `gh`, and the GitHub APIs use
-to carry the token. A placeholder in any other header is never substituted:
-on an allowed host it is forwarded unchanged (so a reflecting upstream can
-only echo the meaningless placeholder back, closing a reflected-header
-exfiltration path); anywhere else it triggers the secret's violation policy
-(block-and-log by default). The llama.cpp server host is additionally listed
-as a passthrough destination, so a request carrying the placeholder to the AI
-server is forwarded unchanged rather than blocked (the placeholder is never
-substituted there).
+The token is stored once in the **msb host secret store** under the
+reference `github/pat`, via `msb secret set --value-stdin` - so it never
+appears in command arguments or shell history. The store always uses msb's
+file backend (owner-private files under the msb home), because the keyring
+backend doesn't work over headless SSH sessions.
 
-The token *is* persisted in the **host's** `~/.bashrc` (shell-escaped). This is
-required, not a leak: msb resolves `GITHUB_TOKEN@...` from the host environment
-when performing the substitution, so it must be available to `msb start` after
-reboots. Note the host rc therefore holds the plaintext token, protected only
-by normal host file permissions.
+`provision` then passes a scoped secret config (`msb create --secret-conf`)
+that binds `GITHUB_TOKEN` to the store reference. The durable sandbox
+configuration stores only the reference - no plaintext anywhere in it - and
+msb resolves the real value from the store whenever the sandbox starts,
+including `msb start` after a reboot. Nothing needs to be exported in the
+host's shell environment.
+
+At request time the guest environment receives only a meaningless
+placeholder. msb substitutes the real value host-side at the network
+boundary, only on egress to the allowed GitHub hosts (`github.com`,
+`api.github.com`, `*.githubusercontent.com`). Requests anywhere else see
+only the placeholder. The secret config restricts substitution to the
+`Authorization` header - the only header `git`, `gh`, and the GitHub APIs
+use to carry the token. A placeholder in any other header is never
+substituted: on an allowed host it is forwarded unchanged (so a reflecting
+upstream can only echo the meaningless placeholder back, closing a
+reflected-header exfiltration path); anywhere else it triggers the secret's
+violation policy (block-and-log by default). The llama.cpp server host is
+additionally listed as a passthrough destination, so a request carrying the
+placeholder to the AI server is forwarded unchanged rather than blocked (the
+placeholder is never substituted there).
+
+To rotate the token later:
+
+```bash
+printf '%s' "$NEW_TOKEN" | msb secret set github/pat --value-stdin
+msb restart <sandbox>   # pick up the rotated value
+```
