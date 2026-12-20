@@ -47,15 +47,22 @@ sandbox provision
 Runs an interactive prompt that collects:
 
 1. **Sandbox name** - unique identifier for the container
-2. **AI server** - host and port of your llama.cpp server
-3. **GitHub token** (optional) - classic PAT with `repo` and `workflow` scopes
+2. **Git identity** - user name and email
+3. **AI server** - host and port of your llama.cpp server
+4. **GitHub token** (optional) - classic PAT with `repo` and `workflow`
+   scopes; Enter keeps the already-stored token, if any
+
+Values other than the sandbox name and token are stored in
+`~/.config/agent-server-scripts/sandbox-defaults.json` and reused as the
+prompt defaults on subsequent runs: each prompt shows the stored value and
+Enter keeps it.
 
 Provisioning installs the following inside the sandbox:
 - APT packages (gh, neovim, git, curl, jq, tmux, build-essential, fd-find, ripgrep)
 - nvm + Node.js (latest LTS)
 - [pi](https://github.com/earendil-works/pi-coding-agent) (global npm install)
 - `pi-llama-cpp` extension
-- Git user identity (configurable via env vars) and default branch (`main`)
+- Git user identity and default branch (`main`)
 - llama.cpp server URL in pi settings
 - Default working directory set to `~/git` on SSH login
 
@@ -92,19 +99,17 @@ Key settings in `sandbox` are overridable via environment variables:
 | `SANDBOX_SHELL` | `/bin/bash` | Default shell for interactive sessions (not `$SHELL`, which is the user's login shell) |
 | `WORKDIR` | `~/git` | Default working directory (SFTP) / SSH login cd target |
 | `SANDBOX_DIR` | `~/sandboxes` | Host directory where `sandbox extract` places sandbox workdirs |
-| `GIT_USER_NAME` | `ChumpChief-bot` | Git user name |
-| `GIT_USER_EMAIL` | `chump.chief.bot@gmail.com` | Git user email |
-| `LLAMA_HOST` | - | Hostname of the llama.cpp server; skips the host prompt if set |
-| `LLAMA_PORT` | - | Port of the llama.cpp server; skips the port prompt if set |
 
 The `provision` command also prompts interactively for:
 
-| Prompt | Env override | Description |
-|---|---|---|
-| Sandbox name | - | Unique container name |
-| llama.cpp host | `LLAMA_HOST` | Hostname of the llama.cpp server (prompted only if unset) |
-| llama.cpp port | `LLAMA_PORT` | Port of the llama.cpp server (prompted only if unset) |
-| GitHub token | `GITHUB_TOKEN` | Classic PAT for repo/workflow access |
+| Prompt | Description |
+|---|---|
+| Sandbox name | Unique container name |
+| Git user name | Author name recorded on commits |
+| Git user email | Author email recorded on commits |
+| llama.cpp host | Hostname of the llama.cpp server |
+| llama.cpp port | Port of the llama.cpp server |
+| GitHub token | Classic PAT for repo/workflow access (optional) |
 
 ### How the GitHub token is handled
 
@@ -115,11 +120,13 @@ file backend (owner-private files under the msb home), because the keyring
 backend doesn't work over headless SSH sessions.
 
 `provision` then passes a scoped secret config (`msb create --secret-conf`)
-that binds `GITHUB_TOKEN` to the store reference. The durable sandbox
-configuration stores only the reference - no plaintext anywhere in it - and
-msb resolves the real value from the store whenever the sandbox starts,
-including `msb start` after a reboot. Nothing needs to be exported in the
-host's shell environment.
+that binds `GITHUB_TOKEN` to the store reference. The config is written on
+every provision: when no new token is entered, the sandbox uses the
+already-stored token, if any. The durable sandbox configuration stores only
+the reference - no plaintext anywhere in it - and msb resolves the real
+value from the store whenever the sandbox starts, including `msb start`
+after a reboot. Nothing needs to be exported in the host's shell
+environment.
 
 At request time the guest environment receives only a meaningless
 placeholder. msb substitutes the real value host-side at the network

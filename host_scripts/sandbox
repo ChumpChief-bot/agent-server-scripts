@@ -24,6 +24,17 @@ BASE_NET_RULES=("allow@host" "allow@public")
 # user's login shell would silently leak into the sandbox config.
 SANDBOX_SHELL="${SANDBOX_SHELL:-/bin/bash}"
 
+# --------------------------------------------------------------
+# Persistent provisioning config
+# --------------------------------------------------------------
+# Values entered during `sandbox provision` are stored in SANDBOX_DEFAULTS
+# and reused as defaults on subsequent runs. Precedence for each value:
+# newly entered > stored config > hardcoded default below.
+CONFIG_DIR="${HOME}/.config/agent-server-scripts"
+SANDBOX_DEFAULTS="${CONFIG_DIR}/sandbox-defaults.json"
+DEFAULT_GIT_USER_NAME="ChumpChief-bot"
+DEFAULT_GIT_USER_EMAIL="chump.chief.bot@gmail.com"
+
 # Resolve the resources directory relative to this script, so it works both
 # from a repo clone and from the ~/bin copy laid down by setup_host
 # (~/bin/../sandbox_resources == ~/sandbox_resources).
@@ -86,14 +97,38 @@ sandbox_exists() {
     msb list -q 2>/dev/null | grep -Fxq "${name}"
 }
 
-# LLAMA_HOST and LLAMA_PORT are an all-or-nothing pair.
-validate_llama_config() {
-    if [[ -n "${LLAMA_HOST:-}" && -z "${LLAMA_PORT:-}" ]]; then
-        die "LLAMA_PORT must be set when LLAMA_HOST is set."
+# Read a value from the persistent config; empty if unset.
+config_get() {
+    local key="$1"
+    [[ -f "${SANDBOX_DEFAULTS}" ]] || return 0
+    jq -r --arg k "${key}" '.[$k] // empty' "${SANDBOX_DEFAULTS}" 2>/dev/null || true
+}
+
+# Write a value to the persistent config, creating it if needed.
+config_set() {
+    local key="$1" value="$2"
+    mkdir -p "${CONFIG_DIR}"
+    [[ -f "${SANDBOX_DEFAULTS}" ]] || echo '{}' > "${SANDBOX_DEFAULTS}"
+    if ! jq --arg k "${key}" --arg v "${value}" '.[$k] = $v' "${SANDBOX_DEFAULTS}" \
+        > "${SANDBOX_DEFAULTS}.tmp"; then
+        die "Could not update ${SANDBOX_DEFAULTS}."
     fi
-    if [[ -z "${LLAMA_HOST:-}" && -n "${LLAMA_PORT:-}" ]]; then
-        die "LLAMA_HOST must be set when LLAMA_PORT is set."
+    mv "${SANDBOX_DEFAULTS}.tmp" "${SANDBOX_DEFAULTS}"
+}
+
+# Prompt for a value, showing the current value as the default; Enter keeps
+# it. The result is stored in the persistent config and echoed back (the
+# prompt itself goes to stderr, so it does not pollute the capture).
+prompt_config_value() {
+    local key="$1" label="$2" current="$3" input value
+    if [[ -n "${current}" ]]; then
+        read -rp "[sandbox] Enter ${label} [${current}]: " input
+    else
+        read -rp "[sandbox] Enter ${label}: " input
     fi
+    value="${input:-${current}}"
+    config_set "${key}" "${value}"
+    printf '%s' "${value}"
 }
 
 # Validate a sandbox name: an alphanumeric first character, then alphanumerics,
@@ -137,9 +172,7 @@ build_create_args() {
     done
 
     # Llama.cpp server rule (format: allow@host:tcp:port)
-    if [[ -n "${LLAMA_HOST:-}" ]]; then
-        out_args+=(--net-rule "allow@${LLAMA_HOST}:tcp:${LLAMA_PORT}")
-    fi
+    out_args+=(--net-rule "allow@${LLAMA_HOST}:tcp:${LLAMA_PORT}")
 }
 
 # Verify msb uses the file secret backend configured by setup_host. Verify
@@ -199,9 +232,7 @@ write_secret_conf() {
         # passthrough lets requests to the AI server that carry the
         # placeholder go through unchanged - no substitution, and no
         # violation-policy block either.
-        if [[ -n "${LLAMA_HOST:-}" ]]; then
-            printf '  passthrough: ["%s"]\n' "${LLAMA_HOST}"
-        fi
+        printf '  passthrough: ["%s"]\n' "${LLAMA_HOST}"
     } > "$path"
     printf '%s\n' "$path"
 }
@@ -212,24 +243,36 @@ prompt_config() {
     read -rp "[sandbox] Enter sandbox name: " SANDBOX_NAME
     validate_sandbox_name
 
-    info "=== AI Server ==="
-    # Host/port can be preset via the LLAMA_HOST/LLAMA_PORT environment
-    # variables (like every other config knob); only prompt for what's unset.
-    if [[ -z "${LLAMA_HOST:-}" ]]; then
-        read -rp "[sandbox] Enter llama.cpp server host (e.g. example-server-name): " LLAMA_HOST
-    fi
-    if [[ -z "${LLAMA_PORT:-}" ]]; then
-        read -rp "[sandbox] Enter llama.cpp server port (e.g. 8080): " LLAMA_PORT
-    fi
-    validate_llama_config
+    # Each value resolves as: stored config > hardcoded default. The prompt
+    # shows the resolved value; Enter keeps it, and the result is stored for
+    # the next run.
+    info "=== Git Identity ==="
+    GIT_USER_NAME="$(config_get git_user_name)"
+    GIT_USER_NAME="${GIT_USER_NAME:-${DEFAULT_GIT_USER_NAME}}"
+    GIT_USER_EMAIL="$(config_get git_user_email)"
+    GIT_USER_EMAIL="${GIT_USER_EMAIL:-${DEFAULT_GIT_USER_EMAIL}}"
+    GIT_USER_NAME="$(prompt_config_value git_user_name "Git user name" "${GIT_USER_NAME}")"
+    GIT_USER_EMAIL="$(prompt_config_value git_user_email "Git user email" "${GIT_USER_EMAIL}")"
 
-    info "=== GitHub Token (optional) ==="
-    if [[ -z "${GITHUB_TOKEN:-}" ]]; then
-        info "Enter GitHub classic PAT for the bot account (scopes: repo, workflow)"
-        info "(leave blank to skip, Ctrl+C to abort)"
-        read -rsp "[sandbox] Token: " GITHUB_TOKEN
-        echo
-    fi
+    info "=== AI Server ==="
+    # Both are required: always prompt (the stored value is the default and
+    # Enter keeps it), re-prompting only if the result is empty.
+    LLAMA_HOST="$(config_get llama_host)"
+    while true; do
+        LLAMA_HOST="$(prompt_config_value llama_host "llama.cpp server host (e.g. example-server-name)" "${LLAMA_HOST}")"
+        [[ -n "${LLAMA_HOST}" ]] && break
+    done
+    LLAMA_PORT="$(config_get llama_port)"
+    while true; do
+        LLAMA_PORT="$(prompt_config_value llama_port "llama.cpp server port (e.g. 8080)" "${LLAMA_PORT}")"
+        [[ -n "${LLAMA_PORT}" ]] && break
+    done
+
+    info "=== GitHub Token ==="
+    info "Enter GitHub classic PAT for the bot account (scopes: repo, workflow)"
+    info "(leave blank to keep the existing token, if any; Ctrl+C to abort)"
+    read -rsp "[sandbox] Token: " GITHUB_TOKEN
+    echo
 
     if [[ -n "${GITHUB_TOKEN}" ]]; then
         while true; do
@@ -289,18 +332,18 @@ cmd_provision() {
     build_create_args create_args
 
     # Bind the GitHub token through a scoped secret config that references
-    # the host secret store; the durable sandbox config then stores only the
-    # reference, and `msb start` resolves the value from the store (no host
-    # environment variable required).
-    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-        local secret_conf
-        secret_conf=$(write_secret_conf)
-        # shellcheck disable=SC2064  # expand the path now, not at trap time
-        # RETURN covers normal completion; EXIT also fires if a later step
-        # calls die (exit) before the function returns.
-        trap "rm -f '${secret_conf}'" RETURN EXIT
-        create_args+=(--secret-conf "${secret_conf}")
-    fi
+    # the host secret store; the durable sandbox config stores only the
+    # reference, and `msb start` resolves the value from the store.
+    # Always written, even when no token was entered above: the new sandbox
+    # then uses whatever token is already stored, if any (rotate-token
+    # replaces it).
+    local secret_conf
+    secret_conf=$(write_secret_conf)
+    # shellcheck disable=SC2064  # expand the path now, not at trap time
+    # RETURN covers normal completion; EXIT also fires if a later step
+    # calls die (exit) before the function returns.
+    trap "rm -f '${secret_conf}'" RETURN EXIT
+    create_args+=(--secret-conf "${secret_conf}")
 
     # Create the sandbox (background mode = persistent)
     info "Creating sandbox (image=${IMAGE}, cpus=${CPUS}, mem=${MEMORY})..."
@@ -319,12 +362,10 @@ cmd_provision() {
     # Run all in-sandbox initialization in one ordered pass.
     # Config is passed explicitly so host env overrides actually take effect.
     local init_args=()
-    init_args+=(--git-name "${GIT_USER_NAME:-ChumpChief-bot}")
-    init_args+=(--git-email "${GIT_USER_EMAIL:-chump.chief.bot@gmail.com}")
+    init_args+=(--git-name "${GIT_USER_NAME}")
+    init_args+=(--git-email "${GIT_USER_EMAIL}")
     init_args+=(--workdir "${WORKDIR}")
-    if [[ -n "${LLAMA_HOST:-}" ]]; then
-        init_args+=(--llama-url "http://${LLAMA_HOST}:${LLAMA_PORT}")
-    fi
+    init_args+=(--llama-url "http://${LLAMA_HOST}:${LLAMA_PORT}")
 
     info "Running sandbox initialization..."
     msb exec "${SANDBOX_NAME}" -- bash /tmp/init_sandbox.sh "${init_args[@]}"
