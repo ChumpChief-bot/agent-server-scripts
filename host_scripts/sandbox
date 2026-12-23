@@ -44,9 +44,6 @@ RESOURCES_DIR="${SCRIPT_DIR}/../sandbox_resources"
 # Default working directory for SSH login, SFTP, and exec
 WORKDIR="${WORKDIR:-~/git}"
 
-# Host directory where `sandbox extract` places sandbox workdirs
-SANDBOX_DIR="${SANDBOX_DIR:-~/sandboxes}"
-
 # msb host secret-store reference the GitHub token is stored under
 GITHUB_SECRET_REF="github/pat"
 
@@ -187,27 +184,97 @@ check_file_secret_store() {
     fi
 }
 
-# Validate $GITHUB_TOKEN against the GitHub API; sets HTTP_CODE. The auth
-# header goes to curl via a config on stdin, never via -H: argv is
-# world-readable through /proc/<pid>/cmdline, so a -H flag would expose the
-# token to every local user for the duration of each request.
-github_token_is_valid() {
-    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --config - https://api.github.com/user 2>/dev/null <<EOF
+# Validate $GITHUB_TOKEN and its scopes against the GitHub API; prints a
+# human-readable reason to stdout on failure. The auth header goes to curl
+# via a config on stdin, never via -H: argv is world-readable through
+# /proc/<pid>/cmdline, so a -H flag would expose the token to every local
+# user for the duration of each request.
+validate_github_token() {
+    # -w builds a JSON object wrapping the status code and the response
+    # headers (curl >= 7.83), so jq parses the whole response in one
+    # structure.
+    local response curl_rc=0
+    response=$(curl -s -o /dev/null -w '{"response_code": %{http_code}, "headers": %{header_json}}' --config - https://api.github.com/user 2>/dev/null <<EOF
 header = "Authorization: token ${GITHUB_TOKEN}"
 EOF
-)
-    [[ "${HTTP_CODE}" == "200" ]]
+) || curl_rc=$?
+
+    # Non-zero exit means no HTTP response arrived (DNS, connection, TLS,
+    # timeout); there is no code to parse, so fail without invoking jq.
+    if ((curl_rc != 0)); then
+        echo "GITHUB_TOKEN invalid (no HTTP response)."
+        return 1
+    fi
+
+    local response_code
+    response_code=$(jq -r '.response_code' <<<"${response}")
+    if [[ "${response_code}" != "200" ]]; then
+        echo "GITHUB_TOKEN invalid (HTTP ${response_code})."
+        return 1
+    fi
+
+    # Classic PATs always report their granted scopes; curl renders each
+    # header as an array of values, so [0] takes the single X-OAuth-Scopes
+    # string; jq splits that comma-separated list into an array and
+    # subtracts the granted scopes from the required ones; any output is
+    # the missing list (empty means all present).
+    local missing_scopes
+    missing_scopes=$(jq -r --arg required "repo,workflow" '
+        ((.headers["x-oauth-scopes"][0] // "") | split(",") | map(gsub(" "; ""))) as $granted
+        | ($required | split(",")) - $granted
+        | join(",")
+    ' <<<"${response}")
+    if [[ -n "${missing_scopes}" ]]; then
+        echo "GITHUB_TOKEN is missing required scope(s): ${missing_scopes}."
+        return 1
+    fi
+
+    return 0
 }
 
-# Store the token from $GITHUB_TOKEN in the msb host secret store under
-# $GITHUB_SECRET_REF, after verifying the file backend is active. The token
-# travels via stdin, never argv or a world-readable file.
-store_github_token() {
-    check_file_secret_store || return 1
+# Prompt for $GITHUB_TOKEN until a valid token is entered, then store it in
+# the msb host secret store, dying on failure. Blank input leaves the token
+# as-is. Storing immediately after validation means a later provisioning
+# failure doesn't lose the token.
+prompt_and_store_github_token() {
+    local error_details=""
+    info "Enter the GitHub classic PAT for the bot account (scopes: repo, workflow)"
+    info "(leave blank to keep the existing token)"
+    while true; do
+        read -rsp "[sandbox] Token: " GITHUB_TOKEN
+        echo
+        if [[ -z "${GITHUB_TOKEN}" ]]; then
+            info "Leaving the token as-is."
+            return 0
+        fi
+        if error_details=$(validate_github_token); then
+            info "GITHUB_TOKEN valid -> github.com, api.github.com, *.githubusercontent.com"
+            break
+        fi
+        info "${error_details}"
+        info "Please enter a token with 'repo' and 'workflow' scopes (leave blank to keep the existing token)."
+    done
+
+    info "Storing GITHUB_TOKEN in the msb host secret store as '${GITHUB_SECRET_REF}'..."
+    if ! check_file_secret_store; then
+        die "Could not store GITHUB_TOKEN in the msb secret store."
+    fi
     local err
+    # The token travels via stdin (--value-stdin), never argv or a
+    # world-readable file; argv is world-readable via /proc/<pid>/cmdline.
     if ! err=$(printf '%s' "${GITHUB_TOKEN}" | msb secret set "${GITHUB_SECRET_REF}" --value-stdin 2>&1); then
         error "msb secret set failed: ${err}"
-        return 1
+        die "Could not store GITHUB_TOKEN in the msb secret store."
+    fi
+    # Running sandboxes resolve the secret at start, so they keep the old
+    # token until restarted; stopped ones pick it up on next start.
+    local running name
+    running=$(msb ls --running -q 2>/dev/null) || running=""
+    if [[ -n "${running}" ]]; then
+        info "Running sandbox(es) keep the old token until restarted:"
+        while IFS= read -r name; do
+            info "  ${name}"
+        done <<<"${running}"
     fi
 }
 
@@ -265,51 +332,47 @@ prompt_config() {
     LLAMA_PORT="$(config_get llama_port)"
     while true; do
         LLAMA_PORT="$(prompt_config_value llama_port "llama.cpp server port (e.g. 8080)" "${LLAMA_PORT}")"
-        [[ -n "${LLAMA_PORT}" ]] && break
+        if [[ "${LLAMA_PORT}" =~ ^[0-9]+$ ]] && ((10#${LLAMA_PORT} >= 1 && 10#${LLAMA_PORT} <= 65535)); then
+            break
+        fi
+        info "Invalid port '${LLAMA_PORT}': must be a number between 1 and 65535. Please try again."
     done
 
     info "=== GitHub Token ==="
-    info "Enter GitHub classic PAT for the bot account (scopes: repo, workflow)"
-    info "(leave blank to keep the existing token, if any; Ctrl+C to abort)"
-    read -rsp "[sandbox] Token: " GITHUB_TOKEN
-    echo
-
-    if [[ -n "${GITHUB_TOKEN}" ]]; then
-        while true; do
-            if github_token_is_valid; then
-                info "GITHUB_TOKEN valid -> github.com, api.github.com, *.githubusercontent.com"
-                break
-            else
-                info "GITHUB_TOKEN invalid (HTTP ${HTTP_CODE}). Please enter a new one, or Ctrl+C to abort."
-                read -rsp "[sandbox] Token: " GITHUB_TOKEN
-                echo
-                [[ -z "${GITHUB_TOKEN}" ]] && break
-            fi
-        done
-    fi
+    prompt_and_store_github_token
 }
 
 # --------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------
 
+# State tracked for provision_cleanup, deliberately global: on a normal
+# exit the EXIT trap fires after cmd_provision has returned, so its
+# locals are no longer available.
+PROVISION_SANDBOX_CREATED=0
+PROVISION_SECRET_CONF=""
+
+# Exit-trap handler for cmd_provision. Cleans up:
+#   - The temp secret config (always).
+#   - The half-built sandbox, if `msb create` succeeded but a later
+#     step failed.
+provision_cleanup() {
+    local rc=$?
+    rm -f "${PROVISION_SECRET_CONF}"
+    if ((PROVISION_SANDBOX_CREATED)) && ((rc != 0)); then
+        error "Provisioning failed; removing partially created sandbox '${SANDBOX_NAME:-}'."
+        msb remove "${SANDBOX_NAME:-}" \
+            || error "Could not remove '${SANDBOX_NAME:-}'; remove it manually: msb remove ${SANDBOX_NAME:-}"
+    fi
+}
+
 cmd_provision() {
+    trap provision_cleanup EXIT
+
     check_host_deps
 
     # Collect configuration interactively
     prompt_config
-
-    # Store the token in the msb host secret store. msb binds the secret to
-    # the sandbox as a store reference and resolves the real value host-side
-    # at the network boundary (the sandbox only ever sees a placeholder), so
-    # the token never enters the sandbox, ~/.bashrc, or any child process
-    # environment. Deliberately done immediately after validation, before
-    # any provisioning steps: if provisioning later fails, the token is
-    # already preserved and doesn't have to be re-entered on the next run.
-    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-        info "Storing GITHUB_TOKEN in the msb host secret store as '${GITHUB_SECRET_REF}'..."
-        store_github_token || die "Could not store GITHUB_TOKEN in the msb secret store."
-    fi
 
     info "Provisioning sandbox '${SANDBOX_NAME}'..."
 
@@ -339,15 +402,13 @@ cmd_provision() {
     # replaces it).
     local secret_conf
     secret_conf=$(write_secret_conf)
-    # shellcheck disable=SC2064  # expand the path now, not at trap time
-    # RETURN covers normal completion; EXIT also fires if a later step
-    # calls die (exit) before the function returns.
-    trap "rm -f '${secret_conf}'" RETURN EXIT
+    PROVISION_SECRET_CONF="${secret_conf}"
     create_args+=(--secret-conf "${secret_conf}")
 
     # Create the sandbox (background mode = persistent)
     info "Creating sandbox (image=${IMAGE}, cpus=${CPUS}, mem=${MEMORY})..."
     msb create "${create_args[@]}" "${IMAGE}"
+    PROVISION_SANDBOX_CREATED=1
 
     # Wait for the sandbox agent to be ready
     info "Waiting for sandbox to boot..."
@@ -397,9 +458,7 @@ cmd_extract() {
         die "Sandbox '${name}' not found."
     fi
 
-    # Expand a leading ~ in the destination root (mkdir/rm don't do it for us)
-    local dest_root="${SANDBOX_DIR/#\~/$HOME}"
-    local dest="${dest_root}/${name}"
+    local dest="${HOME}/sandboxes/${name}"
 
     info "Extracting workdir from sandbox '${name}' to ${dest}..."
 
@@ -444,26 +503,7 @@ cmd_rotate_token() {
     check_host_deps
 
     info "=== Rotate GitHub Token ==="
-    info "Enter the new GitHub classic PAT for the bot account (scopes: repo, workflow)"
-    info "(Ctrl+C to abort)"
-    read -rsp "[sandbox] Token: " GITHUB_TOKEN
-    echo
-
-    while true; do
-        if [[ -z "${GITHUB_TOKEN}" ]]; then
-            die "A token is required to rotate."
-        fi
-        if github_token_is_valid; then
-            break
-        fi
-        info "GITHUB_TOKEN invalid (HTTP ${HTTP_CODE}). Please enter a new one, or Ctrl+C to abort."
-        read -rsp "[sandbox] Token: " GITHUB_TOKEN
-        echo
-    done
-
-    store_github_token || die "Could not store the rotated token."
-    info "GitHub token rotated. Restart running sandboxes to pick it up:"
-    info "  msb restart <sandbox>"
+    prompt_and_store_github_token
 }
 
 # --------------------------------------------------------------
